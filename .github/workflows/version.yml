@@ -1,0 +1,60 @@
+name: Version
+
+on:
+  pull_request:
+    types: [closed]
+    branches: [master]
+
+permissions:
+  contents: write
+  pull-requests: read
+
+concurrency:
+  group: version
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    if: ${{ github.event.pull_request.merged }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: master
+      # my-claude-mem bumps through uv. task-board bumps through npm, which the runner has.
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: '3.12'
+      - name: Select bump from PR labels
+        id: part
+        env:
+          LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+        run: |
+          part=$(jq -r 'if index("major") then "major" elif index("minor") then "minor" else "patch" end' <<< "$LABELS")
+          echo "value=$part" >> "$GITHUB_OUTPUT"
+      - name: Select plugins the PR changed
+        id: plugins
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          changed=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files?per_page=100" --paginate --jq '.[].filename')
+          plugins=$(jq -r '.plugins[].source | ltrimstr("./")' .claude-plugin/marketplace.json | while read -r dir; do
+            if grep -q "^$dir/" <<< "$changed" && [ -f "$dir/Makefile" ]; then echo "$dir"; fi
+          done | paste -sd ' ' -)
+          echo "Changed plugins: ${plugins:-none}"
+          echo "value=$plugins" >> "$GITHUB_OUTPUT"
+      - name: Bump and commit
+        if: ${{ steps.plugins.outputs.value != '' }}
+        env:
+          PART: ${{ steps.part.outputs.value }}
+          PLUGINS: ${{ steps.plugins.outputs.value }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for dir in $PLUGINS; do
+            make -C "$dir" "version-$PART"
+          done
+          git log --oneline -n "$(wc -w <<< "$PLUGINS")"
+          git push origin master

@@ -3,6 +3,7 @@
 .*
 !.claude-plugin
 !**/.claude-plugin
+!.github
 !**/.lsp.json
 !**/.mcp.json
 !**/.python-version
