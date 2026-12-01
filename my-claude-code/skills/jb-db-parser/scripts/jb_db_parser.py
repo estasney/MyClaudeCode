@@ -20,12 +20,14 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import sqlite3
 import sys
 import xml.etree.ElementTree as ET
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from itertools import count
 from pathlib import Path
+from typing import ClassVar
 
 from sqlalchemy import DDL, Engine, ForeignKey, Text, UniqueConstraint, create_engine, event, func, insert, select, text
 from sqlalchemy.exc import SQLAlchemyError
@@ -38,39 +40,60 @@ from sqlalchemy.orm import (
     mapped_column,
     relationship,
 )
+from sqlalchemy.pool import ConnectionPoolEntry
 
 
 class Base(DeclarativeBase):
     # STRICT tables accept only INTEGER, REAL, TEXT, BLOB and ANY column types.
-    type_annotation_map = {str: Text}
+    type_annotation_map: ClassVar[dict[type[str], type[Text]]] = {str: Text}
 
 
 class DataSource(Base):
     """One configured connection: its definition and the model file introspected from it."""
 
     __tablename__ = "data_sources"
-    __table_args__ = {"sqlite_strict": True}
+    __table_args__ = ({"sqlite_strict": True},)
 
     id: Mapped[int] = mapped_column(primary_key=True)
     key: Mapped[str] = mapped_column(unique=True, comment="uuid when known, else the model file path")
-    name: Mapped[str | None]
-    uuid: Mapped[str | None]
-    rdbms: Mapped[str | None]
-    format_version: Mapped[str | None]
-    driver: Mapped[str | None]
-    jdbc_url: Mapped[str | None]
-    definition_file: Mapped[str | None]
-    model_file: Mapped[str | None]
+    name: Mapped[str | None] = mapped_column()
+    uuid: Mapped[str | None] = mapped_column()
+    rdbms: Mapped[str | None] = mapped_column()
+    format_version: Mapped[str | None] = mapped_column()
+    driver: Mapped[str | None] = mapped_column()
+    jdbc_url: Mapped[str | None] = mapped_column()
+    definition_file: Mapped[str | None] = mapped_column()
+    model_file: Mapped[str | None] = mapped_column()
 
     objects: Mapped[list[DbObject]] = relationship(back_populates="data_source", cascade="all, delete-orphan")
     sources: Mapped[list[SourceText]] = relationship(back_populates="data_source", cascade="all, delete-orphan")
+
+
+class Prop(Base):
+    """One property of an object: a childless child element or an extra attribute."""
+
+    __tablename__ = "props"
+    __table_args__ = ({"sqlite_strict": True},)
+
+    object_id: Mapped[int] = mapped_column(ForeignKey("objects.id", ondelete="CASCADE"), primary_key=True)
+    key: Mapped[str] = mapped_column(primary_key=True, comment="DataType, NotNull, ColNames, Comment, ...")
+    value: Mapped[str | None] = mapped_column()
+
+    owner: Mapped[DbObject] = relationship(back_populates="props")
+
+    @classmethod
+    def of(cls, key: str, value: str | None) -> Prop:
+        return cls(key=key, value=value)
 
 
 class DbObject(Base):
     """One element of a dbm model: database, schema, table, column, key, ..."""
 
     __tablename__ = "objects"
-    __table_args__ = (UniqueConstraint("data_source_id", "model_id"), {"sqlite_strict": True})
+    __table_args__ = (
+        UniqueConstraint("data_source_id", "model_id"),
+        {"sqlite_strict": True},
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     data_source_id: Mapped[int] = mapped_column(ForeignKey("data_sources.id", ondelete="CASCADE"), index=True)
@@ -83,43 +106,28 @@ class DbObject(Base):
     path: Mapped[str | None] = mapped_column(comment="names from the top down, joined with '.'")
 
     data_source: Mapped[DataSource] = relationship(back_populates="objects")
-    parent: Mapped[DbObject | None] = relationship(back_populates="children", remote_side=[id])
+    parent: Mapped[DbObject | None] = relationship(back_populates="children", remote_side="DbObject.id")
     children: Mapped[list[DbObject]] = relationship(back_populates="parent")
     props: Mapped[dict[str, Prop]] = relationship(
         collection_class=attribute_keyed_dict("key"),
         cascade="all, delete-orphan",
         back_populates="owner",
     )
-    values: AssociationProxy[dict[str, str]] = association_proxy(
-        "props", "value", creator=lambda key, value: Prop(key=key, value=value)
-    )
-
-
-class Prop(Base):
-    """One property of an object: a childless child element or an extra attribute."""
-
-    __tablename__ = "props"
-    __table_args__ = {"sqlite_strict": True}
-
-    object_id: Mapped[int] = mapped_column(ForeignKey("objects.id", ondelete="CASCADE"), primary_key=True)
-    key: Mapped[str] = mapped_column(primary_key=True, comment="DataType, NotNull, ColNames, Comment, ...")
-    value: Mapped[str | None]
-
-    owner: Mapped[DbObject] = relationship(back_populates="props")
+    values: AssociationProxy[dict[str, str]] = association_proxy("props", "value", creator=Prop.of)
 
 
 class SourceText(Base):
     """Stored source text of a view, routine or trigger from a storage_v2 directory."""
 
     __tablename__ = "sources"
-    __table_args__ = {"sqlite_strict": True}
+    __table_args__ = ({"sqlite_strict": True},)
 
     id: Mapped[int] = mapped_column(primary_key=True)
     data_source_id: Mapped[int] = mapped_column(ForeignKey("data_sources.id", ondelete="CASCADE"), index=True)
     path: Mapped[str] = mapped_column(comment="relative to the storage_v2 directory")
     kind: Mapped[str | None] = mapped_column(comment="directory the file sits in")
-    name: Mapped[str | None]
-    text: Mapped[str | None]
+    name: Mapped[str | None] = mapped_column()
+    text: Mapped[str | None] = mapped_column()
 
     data_source: Mapped[DataSource] = relationship(back_populates="sources")
 
@@ -181,7 +189,7 @@ def sqlite_engine(path: Path, *, read_only: bool) -> Engine:
     engine = create_engine(f"sqlite:///{path}")
 
     @event.listens_for(engine, "connect")
-    def set_pragmas(dbapi_connection, _record) -> None:
+    def set_pragmas(dbapi_connection: sqlite3.Connection, _record: ConnectionPoolEntry) -> None:
         cursor = dbapi_connection.cursor()
         cursor.execute("PRAGMA foreign_keys = ON")
         match read_only:
@@ -209,7 +217,9 @@ def local_tag(tag: str) -> str:
 
 
 def is_uuid(value: str) -> bool:
-    return re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", value) is not None
+    return (
+        re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", value) is not None
+    )
 
 
 def sniff(path: Path, marker: bytes) -> bool:
@@ -262,9 +272,7 @@ def walk_model(model: ET.Element) -> Iterator[ParsedObject]:
                     model_id = f"_{synthetic}"
                 case found_id, _, _:
                     model_id = found_id
-            props = {
-                key: value for key, value in child.attrib.items() if key not in ("id", "parent", "name")
-            } | {
+            props = {key: value for key, value in child.attrib.items() if key not in ("id", "parent", "name")} | {
                 local_tag(prop.tag): (prop.text or "")
                 for prop in child
                 if prop.get("id") is None and prop.get("name") is None and len(prop) == 0
@@ -417,7 +425,11 @@ def build(roots: list[Path], out: Path) -> None:
         session.execute(text("PRAGMA defer_foreign_keys = ON"))
         session.add_all(loader.sources.values())
         session.flush()
-        for entity, rows in ((DbObject, loader.object_rows), (Prop, loader.prop_rows), (SourceText, loader.source_rows)):
+        for entity, rows in (
+            (DbObject, loader.object_rows),
+            (Prop, loader.prop_rows),
+            (SourceText, loader.source_rows),
+        ):
             if rows:
                 session.execute(insert(entity), rows)
         counts = session.execute(
@@ -434,21 +446,22 @@ def build(roots: list[Path], out: Path) -> None:
     print("objects: " + ", ".join(f"{kind} {n}" for kind, n in counts))
 
 
-def query(db_path: Path, sql: str, as_json: bool) -> None:
+def query(db_path: Path, sql: str, *, as_json: bool) -> None:
     if not db_path.is_file():
         sys.exit(f"not found: {db_path}")
     engine = sqlite_engine(db_path, read_only=True)
-    with Session(engine) as session:
+    # Ad hoc SQL text has no ORM entities, so it runs on a Core connection.
+    with engine.connect() as connection:
         try:
-            result = session.execute(text(sql))
+            result = connection.execute(text(sql))
         except SQLAlchemyError as error:
             sys.exit(f"sql error: {error.__cause__ or error}")
         headers = list(result.keys())
-        rows = result.all() if result.returns_rows else []
+        rows = result.all() if result.returns_rows else ()
     engine.dispose()
     match as_json:
         case True:
-            print(json.dumps([dict(zip(headers, row)) for row in rows], indent=1, default=str))
+            print(json.dumps([dict(zip(headers, row, strict=True)) for row in rows], indent=1, default=str))
         case False:
             print("\t".join(headers))
             for row in rows:
@@ -469,11 +482,13 @@ def schema(db_path: Path) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description="Load JetBrains IDE database metadata into SQLite and query it.")
     commands = parser.add_subparsers(dest="command", required=True)
 
     build_cmd = commands.add_parser("build", help="parse metadata into a SQLite file")
-    build_cmd.add_argument("paths", nargs="+", type=Path, help=".idea directories, IDE config directories, or model files")
+    build_cmd.add_argument(
+        "paths", nargs="+", type=Path, help=".idea directories, IDE config directories, or model files"
+    )
     build_cmd.add_argument("--out", type=Path, default=Path(".claude/jb-db/metadata.sqlite"))
 
     query_cmd = commands.add_parser("query", help="run read-only SQL against a built file")
@@ -489,9 +504,11 @@ def main() -> None:
         case "build":
             build([path.expanduser() for path in args.paths], args.out.expanduser())
         case "query":
-            query(args.db.expanduser(), args.sql, args.json)
+            query(args.db.expanduser(), args.sql, as_json=args.json)
         case "schema":
             schema(args.db.expanduser())
+        case unknown:
+            parser.error(f"unknown command: {unknown}")
 
 
 if __name__ == "__main__":
