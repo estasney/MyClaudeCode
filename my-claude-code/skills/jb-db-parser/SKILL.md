@@ -54,16 +54,18 @@ uv run "${CLAUDE_SKILL_DIR}/scripts/jb_db_parser.py" schema "<FILE>"
 
 `query` prints tab-separated rows with a header line, or a JSON array with `--json`. `schema` prints the DDL of every table and view in the file.
 
+The script uses SQLAlchemy 2.1. The build writes in WAL mode with foreign keys on. `query` and `schema` set `PRAGMA query_only`, so a write statement fails. For work that SQL alone does not suit, import the ORM models (`DataSource`, `DbObject`, `Prop`, `SourceText`) from the script. `DbObject` has `parent`, `children`, `data_source`, and `values`, a dictionary of its properties.
+
 ## Output Schema
 
-Base tables:
+Base tables. Every table is STRICT, and every foreign key is enforced:
 
-1. `data_sources` — one row per data source: `data_source` key (the uuid), `name`, `rdbms`, `format_version`, `driver`, `jdbc_url`, and the files it came from.
-2. `objects` — one row per model element: `kind` (the XML element name), `name`, `parent_id`, the nearest `database` and `schema`, and `path` (names from the top down, joined with `.`).
-3. `props` — one row per property of an object: `key` is the child element name (`DataType`, `NotNull`, `ColNames`, `Comment`, ...), `value` is its text.
+1. `data_sources` — one row per data source: integer `id`, `key` (the uuid), `name`, `rdbms`, `format_version`, `driver`, `jdbc_url`, and the files it came from.
+2. `objects` — one row per model element: `data_source_id`, `model_id` (the id in the XML), `parent_id` (the parent row's `id`), `kind` (the XML element name), `name`, the nearest `database` and `schema`, and `path` (names from the top down, joined with `.`).
+3. `props` — one row per property of an object: `object_id`, `key` is the child element name (`DataType`, `NotNull`, `ColNames`, `Comment`, ...), `value` is its text.
 4. `sources` — stored source text of views, routines and triggers, with `kind` taken from the directory name.
 
-Views for common questions:
+Views for common questions. Each view has a `data_source` column that holds the data source `key`:
 
 1. `v_relations` — tables, views, materialized views and foreign tables, with comments.
 2. `v_columns` — columns with `position`, `data_type`, `not_null`, `default_expression`, `comment`.
@@ -94,8 +96,7 @@ SELECT key, value FROM props WHERE object_id = (
 
 ```sql
 SELECT kind, count(*) FROM objects GROUP BY kind;
-SELECT DISTINCT o.kind, p.key FROM props p JOIN objects o
-  ON o.data_source = p.data_source AND o.id = p.object_id ORDER BY 1, 2;
+SELECT DISTINCT o.kind, p.key FROM props p JOIN objects o ON o.id = p.object_id ORDER BY 1, 2;
 ```
 
 - An object that the IDE did not introspect is absent. An empty result can mean the schema was outside the introspection scope set in `dataSources.local.xml`, not that the object does not exist. Say so when it matters.

@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = []
+# dependencies = ["sqlalchemy>=2.1"]
 # ///
 """Flatten JetBrains IDE database introspection metadata into a SQLite file for querying.
 
@@ -20,87 +20,120 @@ from __future__ import annotations
 import argparse
 import json
 import re
-import sqlite3
 import sys
 import xml.etree.ElementTree as ET
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from itertools import count
 from pathlib import Path
 
-
-@dataclass
-class DataSource:
-    key: str
-    name: str | None = None
-    uuid: str | None = None
-    rdbms: str | None = None
-    format_version: str | None = None
-    driver: str | None = None
-    jdbc_url: str | None = None
-    definition_file: str | None = None
-    model_file: str | None = None
-
-
-@dataclass
-class DbObject:
-    id: str
-    parent_id: str | None
-    kind: str
-    name: str | None
-    props: dict[str, str] = field(default_factory=dict)
+from sqlalchemy import DDL, Engine, ForeignKey, Text, UniqueConstraint, create_engine, event, func, insert, select, text
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.associationproxy import AssociationProxy, association_proxy
+from sqlalchemy.orm import (
+    DeclarativeBase,
+    Mapped,
+    Session,
+    attribute_keyed_dict,
+    mapped_column,
+    relationship,
+)
 
 
-@dataclass
-class SourceText:
-    data_source: str
-    path: str
-    kind: str
-    name: str
-    text: str
+class Base(DeclarativeBase):
+    # STRICT tables accept only INTEGER, REAL, TEXT, BLOB and ANY column types.
+    type_annotation_map = {str: Text}
 
 
-def ddl() -> str:
-    return """
-CREATE TABLE data_sources (
-    data_source TEXT PRIMARY KEY,  -- uuid when known, else the model file path
-    name TEXT, uuid TEXT, rdbms TEXT, format_version TEXT,
-    driver TEXT, jdbc_url TEXT, definition_file TEXT, model_file TEXT
-);
-CREATE TABLE objects (
-    data_source TEXT NOT NULL,
-    id TEXT NOT NULL,
-    parent_id TEXT,
-    kind TEXT NOT NULL,     -- XML element name: database, schema, table, view, column, key, ...
-    name TEXT,
-    database TEXT,          -- nearest ancestor of kind database
-    schema TEXT,            -- nearest ancestor of kind schema
-    path TEXT,              -- names from the top down, joined with '.'
-    PRIMARY KEY (data_source, id)
-);
-CREATE INDEX objects_kind ON objects (kind, name);
-CREATE INDEX objects_parent ON objects (data_source, parent_id);
-CREATE TABLE props (
-    data_source TEXT NOT NULL,
-    object_id TEXT NOT NULL,
-    key TEXT NOT NULL,      -- child element or attribute name: DataType, NotNull, ColNames, ...
-    value TEXT,
-    PRIMARY KEY (data_source, object_id, key)
-);
-CREATE TABLE sources (
-    data_source TEXT NOT NULL,
-    path TEXT NOT NULL,     -- relative to the data source's storage directory
-    kind TEXT,              -- directory the file sits in: view, routine, trigger, ...
-    name TEXT,
-    text TEXT
-);
+class DataSource(Base):
+    """One configured connection: its definition and the model file introspected from it."""
 
+    __tablename__ = "data_sources"
+    __table_args__ = {"sqlite_strict": True}
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    key: Mapped[str] = mapped_column(unique=True, comment="uuid when known, else the model file path")
+    name: Mapped[str | None]
+    uuid: Mapped[str | None]
+    rdbms: Mapped[str | None]
+    format_version: Mapped[str | None]
+    driver: Mapped[str | None]
+    jdbc_url: Mapped[str | None]
+    definition_file: Mapped[str | None]
+    model_file: Mapped[str | None]
+
+    objects: Mapped[list[DbObject]] = relationship(back_populates="data_source", cascade="all, delete-orphan")
+    sources: Mapped[list[SourceText]] = relationship(back_populates="data_source", cascade="all, delete-orphan")
+
+
+class DbObject(Base):
+    """One element of a dbm model: database, schema, table, column, key, ..."""
+
+    __tablename__ = "objects"
+    __table_args__ = (UniqueConstraint("data_source_id", "model_id"), {"sqlite_strict": True})
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    data_source_id: Mapped[int] = mapped_column(ForeignKey("data_sources.id", ondelete="CASCADE"), index=True)
+    model_id: Mapped[str] = mapped_column(comment="id attribute in the XML model")
+    parent_id: Mapped[int | None] = mapped_column(ForeignKey("objects.id", ondelete="CASCADE"), index=True)
+    kind: Mapped[str] = mapped_column(index=True, comment="XML element name")
+    name: Mapped[str | None] = mapped_column(index=True)
+    database: Mapped[str | None] = mapped_column(comment="nearest ancestor of kind database")
+    schema: Mapped[str | None] = mapped_column(comment="nearest ancestor of kind schema")
+    path: Mapped[str | None] = mapped_column(comment="names from the top down, joined with '.'")
+
+    data_source: Mapped[DataSource] = relationship(back_populates="objects")
+    parent: Mapped[DbObject | None] = relationship(back_populates="children", remote_side=[id])
+    children: Mapped[list[DbObject]] = relationship(back_populates="parent")
+    props: Mapped[dict[str, Prop]] = relationship(
+        collection_class=attribute_keyed_dict("key"),
+        cascade="all, delete-orphan",
+        back_populates="owner",
+    )
+    values: AssociationProxy[dict[str, str]] = association_proxy(
+        "props", "value", creator=lambda key, value: Prop(key=key, value=value)
+    )
+
+
+class Prop(Base):
+    """One property of an object: a childless child element or an extra attribute."""
+
+    __tablename__ = "props"
+    __table_args__ = {"sqlite_strict": True}
+
+    object_id: Mapped[int] = mapped_column(ForeignKey("objects.id", ondelete="CASCADE"), primary_key=True)
+    key: Mapped[str] = mapped_column(primary_key=True, comment="DataType, NotNull, ColNames, Comment, ...")
+    value: Mapped[str | None]
+
+    owner: Mapped[DbObject] = relationship(back_populates="props")
+
+
+class SourceText(Base):
+    """Stored source text of a view, routine or trigger from a storage_v2 directory."""
+
+    __tablename__ = "sources"
+    __table_args__ = {"sqlite_strict": True}
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    data_source_id: Mapped[int] = mapped_column(ForeignKey("data_sources.id", ondelete="CASCADE"), index=True)
+    path: Mapped[str] = mapped_column(comment="relative to the storage_v2 directory")
+    kind: Mapped[str | None] = mapped_column(comment="directory the file sits in")
+    name: Mapped[str | None]
+    text: Mapped[str | None]
+
+    data_source: Mapped[DataSource] = relationship(back_populates="sources")
+
+
+def view_ddl() -> list[str]:
+    return [
+        """
 CREATE VIEW v_relations AS
-SELECT o.data_source, o.database, o.schema, o.name AS relation, o.kind, o.id,
-       (SELECT value FROM props p WHERE p.data_source = o.data_source AND p.object_id = o.id
-          AND p.key = 'Comment') AS comment
-FROM objects o
-WHERE o.kind IN ('table', 'view', 'mat-view', 'foreign-table');
-
+SELECT d.key AS data_source, o.database, o.schema, o.name AS relation, o.kind, o.id,
+       (SELECT p.value FROM props p WHERE p.object_id = o.id AND p.key = 'Comment') AS comment
+FROM objects o JOIN data_sources d ON d.id = o.data_source_id
+WHERE o.kind IN ('table', 'view', 'mat-view', 'foreign-table')
+""",
+        """
 CREATE VIEW v_columns AS
 SELECT r.data_source, r.database, r.schema, r.relation, r.kind AS relation_kind,
        c.name AS column_name,
@@ -112,10 +145,11 @@ SELECT r.data_source, r.database, r.schema, r.relation, r.kind AS relation_kind,
        MAX(CASE p.key WHEN 'DefaultExpression' THEN p.value END) AS default_expression,
        MAX(CASE p.key WHEN 'Comment' THEN p.value END) AS comment
 FROM v_relations r
-JOIN objects c ON c.data_source = r.data_source AND c.parent_id = r.id AND c.kind = 'column'
-LEFT JOIN props p ON p.data_source = c.data_source AND p.object_id = c.id
-GROUP BY c.data_source, c.id;
-
+JOIN objects c ON c.parent_id = r.id AND c.kind = 'column'
+LEFT JOIN props p ON p.object_id = c.id
+GROUP BY c.id
+""",
+        """
 CREATE VIEW v_constraints AS
 SELECT r.data_source, r.database, r.schema, r.relation, k.kind, k.name AS constraint_name,
        replace(MAX(CASE p.key WHEN 'ColNames' THEN p.value END), char(10), ', ') AS columns,
@@ -126,24 +160,56 @@ SELECT r.data_source, r.database, r.schema, r.relation, k.kind, k.name AS constr
        replace(MAX(CASE p.key WHEN 'RefColNames' THEN p.value END), char(10), ', ') AS ref_columns,
        MAX(CASE p.key WHEN 'Predicate' THEN p.value END) AS predicate
 FROM v_relations r
-JOIN objects k ON k.data_source = r.data_source AND k.parent_id = r.id
-     AND k.kind IN ('key', 'foreign-key', 'index', 'check')
-LEFT JOIN props p ON p.data_source = k.data_source AND p.object_id = k.id
-GROUP BY k.data_source, k.id;
-
+JOIN objects k ON k.parent_id = r.id AND k.kind IN ('key', 'foreign-key', 'index', 'check')
+LEFT JOIN props p ON p.object_id = k.id
+GROUP BY k.id
+""",
+        """
 CREATE VIEW v_foreign_keys AS
 SELECT data_source, database, schema, relation, constraint_name, columns,
        COALESCE(ref_schema, schema) AS ref_schema, ref_relation, ref_columns
-FROM v_constraints WHERE kind = 'foreign-key';
-"""
+FROM v_constraints WHERE kind = 'foreign-key'
+""",
+    ]
+
+
+for statement in view_ddl():
+    event.listen(Base.metadata, "after_create", DDL(statement))
+
+
+def sqlite_engine(path: Path, *, read_only: bool) -> Engine:
+    engine = create_engine(f"sqlite:///{path}")
+
+    @event.listens_for(engine, "connect")
+    def set_pragmas(dbapi_connection, _record) -> None:
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys = ON")
+        match read_only:
+            case True:
+                cursor.execute("PRAGMA query_only = ON")
+            case False:
+                cursor.execute("PRAGMA journal_mode = WAL")
+                cursor.execute("PRAGMA synchronous = NORMAL")
+        cursor.close()
+
+    return engine
+
+
+@dataclass(eq=False)
+class ParsedObject:
+    model_id: str
+    parent_model_id: str | None
+    kind: str
+    name: str | None
+    props: dict[str, str] = field(default_factory=dict)
 
 
 def local_tag(tag: str) -> str:
     return tag.rsplit("}", 1)[-1]
 
 
-def is_uuid(text: str) -> bool:
-    return re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", text) is not None
+def is_uuid(value: str) -> bool:
+    return re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", value) is not None
 
 
 def sniff(path: Path, marker: bytes) -> bool:
@@ -152,6 +218,14 @@ def sniff(path: Path, marker: bytes) -> bool:
             return marker in handle.read(8192)
     except OSError:
         return False
+
+
+def parse_xml(path: Path) -> ET.Element | None:
+    try:
+        return ET.parse(path).getroot()
+    except (ET.ParseError, OSError) as error:
+        print(f"skip {path}: {error}", file=sys.stderr)
+        return None
 
 
 def discover(roots: list[Path]) -> tuple[list[Path], list[Path], list[Path]]:
@@ -168,37 +242,16 @@ def discover(roots: list[Path]) -> tuple[list[Path], list[Path], list[Path]]:
     return definitions, models, storages
 
 
-def read_definitions(paths: list[Path]) -> dict[str, DataSource]:
-    sources: dict[str, DataSource] = {}
-    for path in paths:
-        try:
-            tree = ET.parse(path)
-        except ET.ParseError as error:
-            print(f"skip {path}: {error}", file=sys.stderr)
-            continue
-        for element in tree.iter("data-source"):
-            uuid = element.get("uuid")
-            if not uuid:
-                continue
-            source = sources.setdefault(uuid, DataSource(key=uuid, uuid=uuid))
-            source.name = element.get("name") or source.name
-            source.driver = element.findtext("driver-ref") or source.driver
-            source.jdbc_url = element.findtext("jdbc-url") or source.jdbc_url
-            if path.name == "dataSources.xml":
-                source.definition_file = str(path)
-    return sources
-
-
-def walk_model(model: ET.Element) -> Iterator[DbObject]:
+def walk_model(model: ET.Element) -> Iterator[ParsedObject]:
     """Yield every object in a database-model element.
 
-    An object is an element with an id attribute. Childless elements under it are its
-    properties. The parent attribute links an object to its parent, and nesting is the
-    fallback when it is absent.
+    An object is an element with an id or a name attribute. Childless elements without
+    either are properties of the enclosing object. The parent attribute links an object
+    to its parent, and nesting is the fallback when it is absent.
     """
     synthetic = 0
 
-    def visit(element: ET.Element, enclosing: str | None) -> Iterator[DbObject]:
+    def visit(element: ET.Element, enclosing: str | None) -> Iterator[ParsedObject]:
         nonlocal synthetic
         for child in element:
             match child.get("id"), child.get("name"), len(child):
@@ -206,154 +259,193 @@ def walk_model(model: ET.Element) -> Iterator[DbObject]:
                     continue  # a property: read by its owner
                 case None, _, _:
                     synthetic += 1
-                    object_id = f"_{synthetic}"
+                    model_id = f"_{synthetic}"
                 case found_id, _, _:
-                    object_id = found_id
+                    model_id = found_id
             props = {
-                key: value
-                for key, value in child.attrib.items()
-                if key not in ("id", "parent", "name")
+                key: value for key, value in child.attrib.items() if key not in ("id", "parent", "name")
             } | {
                 local_tag(prop.tag): (prop.text or "")
                 for prop in child
                 if prop.get("id") is None and prop.get("name") is None and len(prop) == 0
             }
-            yield DbObject(
-                id=object_id,
-                parent_id=child.get("parent") or enclosing,
+            yield ParsedObject(
+                model_id=model_id,
+                parent_model_id=child.get("parent") or enclosing,
                 kind=local_tag(child.tag),
                 name=child.get("name"),
                 props=props,
             )
-            yield from visit(child, object_id)
+            yield from visit(child, model_id)
 
     yield from visit(model, None)
 
 
-def read_model(path: Path, sources: dict[str, DataSource]) -> Iterator[tuple[DataSource, list[DbObject]]]:
-    try:
-        tree = ET.parse(path)
-    except ET.ParseError as error:
-        print(f"skip {path}: {error}", file=sys.stderr)
-        return
-    root = tree.getroot()
-    stem = path.stem
-    wrappers = [root] if local_tag(root.tag) == "dataSource" else list(root.iter("dataSource")) or [root]
-    for wrapper in wrappers:
-        models = [wrapper] if local_tag(wrapper.tag) == "database-model" else list(wrapper.iter("database-model"))
-        for model in models:
-            key = stem if is_uuid(stem) else str(path)
-            source = sources.setdefault(key, DataSource(key=key, uuid=stem if is_uuid(stem) else None))
-            source.name = source.name or wrapper.get("name")
-            source.rdbms = model.get("dbms") or model.get("rdbms") or source.rdbms
-            source.format_version = model.get("format-version")
-            source.model_file = str(path)
-            yield source, list(walk_model(model))
+class Loader:
+    """Collects data sources by key and the rows for their objects, properties and source text.
 
+    Ids are assigned here so that the rows go to the database as ORM bulk inserts. The unit
+    of work would otherwise sort a self-referential object tree row by row.
+    """
 
-def read_storage(storage: Path, sources: dict[str, DataSource]) -> Iterator[SourceText]:
-    owner = storage.parent.name
-    key = owner if is_uuid(owner) else str(storage.parent)
-    sources.setdefault(key, DataSource(key=key, uuid=owner if is_uuid(owner) else None))
-    for file in storage.rglob("*"):
-        if not file.is_file() or file.suffix == ".meta":
-            continue
-        meta = file.with_suffix(".meta")
-        meta_name = next(
-            (
-                line[3:].strip()
-                for line in (meta.read_text(errors="replace").splitlines() if meta.is_file() else [])
-                if line.startswith("#n:")
-            ),
-            None,
-        )
-        # File stems look like "<name>.<hash>": drop the hash when no .meta names the object.
-        name = meta_name or (file.stem.rsplit(".", 1)[0] if "." in file.stem else file.stem)
-        yield SourceText(
-            data_source=key,
-            path=str(file.relative_to(storage)),
-            kind=file.parent.name,
-            name=name,
-            text=file.read_text(errors="replace"),
-        )
+    def __init__(self) -> None:
+        self.sources: dict[str, DataSource] = {}
+        self.object_rows: list[dict[str, object]] = []
+        self.prop_rows: list[dict[str, object]] = []
+        self.source_rows: list[dict[str, object]] = []
+        self.object_ids = count(1)
 
+    def source(self, key: str, uuid: str | None = None) -> DataSource:
+        if key not in self.sources:
+            self.sources[key] = DataSource(id=len(self.sources) + 1, key=key, uuid=uuid)
+        return self.sources[key]
 
-def resolve_paths(objects: list[DbObject]) -> list[tuple[DbObject, str | None, str | None, str]]:
-    by_id = {obj.id: obj for obj in objects}
+    def read_definitions(self, path: Path) -> None:
+        root = parse_xml(path)
+        if root is None:
+            return
+        for element in root.iter("data-source"):
+            if not (uuid := element.get("uuid")):
+                continue
+            source = self.source(uuid, uuid)
+            source.name = element.get("name") or source.name
+            source.driver = element.findtext("driver-ref") or source.driver
+            source.jdbc_url = element.findtext("jdbc-url") or source.jdbc_url
+            if path.name == "dataSources.xml":
+                source.definition_file = str(path)
 
-    def ancestry(obj: DbObject) -> list[DbObject]:
-        chain: list[DbObject] = []
-        seen: set[str] = set()
-        current: DbObject | None = obj
-        while current is not None and current.id not in seen:
-            seen.add(current.id)
-            chain.append(current)
-            current = by_id.get(current.parent_id) if current.parent_id else None
-        return chain[::-1]
+    def read_model(self, path: Path) -> None:
+        root = parse_xml(path)
+        if root is None:
+            return
+        stem = path.stem
+        key = stem if is_uuid(stem) else str(path)
+        wrappers = [root] if local_tag(root.tag) == "dataSource" else list(root.iter("dataSource")) or [root]
+        for wrapper in wrappers:
+            models = [wrapper] if local_tag(wrapper.tag) == "database-model" else list(wrapper.iter("database-model"))
+            for model in models:
+                source = self.source(key, stem if is_uuid(stem) else None)
+                source.name = source.name or wrapper.get("name")
+                source.rdbms = model.get("dbms") or model.get("rdbms") or source.rdbms
+                source.format_version = model.get("format-version")
+                source.model_file = str(path)
+                self.add_objects(source, list(walk_model(model)))
 
-    def nearest(chain: list[DbObject], kind: str) -> str | None:
-        return next((item.name for item in reversed(chain) if item.kind == kind), None)
+    def add_objects(self, source: DataSource, parsed: list[ParsedObject]) -> None:
+        ids = {item.model_id: next(self.object_ids) for item in parsed}
+        by_model_id = {item.model_id: item for item in parsed}
 
-    return [
-        (obj, nearest(chain, "database"), nearest(chain, "schema"), ".".join(i.name for i in chain if i.name))
-        for obj in objects
-        for chain in [ancestry(obj)]
-    ]
+        def lineage(item: ParsedObject) -> list[ParsedObject]:
+            chain: list[ParsedObject] = []
+            current: ParsedObject | None = item
+            while current is not None and current not in chain:
+                chain.append(current)
+                current = by_model_id.get(current.parent_model_id) if current.parent_model_id else None
+            return chain[::-1]
+
+        def nearest(chain: list[ParsedObject], kind: str) -> str | None:
+            return next((link.name for link in reversed(chain) if link.kind == kind), None)
+
+        for item in parsed:
+            chain = lineage(item)
+            object_id = ids[item.model_id]
+            self.object_rows.append(
+                {
+                    "id": object_id,
+                    "data_source_id": source.id,
+                    "model_id": item.model_id,
+                    "parent_id": ids.get(item.parent_model_id) if item.parent_model_id else None,
+                    "kind": item.kind,
+                    "name": item.name,
+                    "database": nearest(chain, "database"),
+                    "schema": nearest(chain, "schema"),
+                    "path": ".".join(link.name for link in chain if link.name),
+                }
+            )
+            self.prop_rows.extend(
+                {"object_id": object_id, "key": key, "value": value} for key, value in item.props.items()
+            )
+
+    def read_storage(self, storage: Path) -> None:
+        owner = storage.parent.name
+        source = self.source(owner if is_uuid(owner) else str(storage.parent), owner if is_uuid(owner) else None)
+        for file in storage.rglob("*"):
+            if not file.is_file() or file.suffix == ".meta":
+                continue
+            meta = file.with_suffix(".meta")
+            meta_name = next(
+                (
+                    line[3:].strip()
+                    for line in (meta.read_text(errors="replace").splitlines() if meta.is_file() else [])
+                    if line.startswith("#n:")
+                ),
+                None,
+            )
+            # File stems look like "<name>.<hash>": drop the hash when no .meta names the object.
+            name = meta_name or (file.stem.rsplit(".", 1)[0] if "." in file.stem else file.stem)
+            self.source_rows.append(
+                {
+                    "data_source_id": source.id,
+                    "path": str(file.relative_to(storage)),
+                    "kind": file.parent.name,
+                    "name": name,
+                    "text": file.read_text(errors="replace"),
+                }
+            )
 
 
 def build(roots: list[Path], out: Path) -> None:
-    missing = [str(root) for root in roots if not root.exists()]
-    if missing:
+    if missing := [str(root) for root in roots if not root.exists()]:
         sys.exit(f"not found: {', '.join(missing)}")
     definitions, models, storages = discover(roots)
-    sources = read_definitions(definitions)
-    loaded = [pair for path in models for pair in read_model(path, sources)]
-    texts = [text for storage in storages for text in read_storage(storage, sources)]
+    loader = Loader()
+    for path in definitions:
+        loader.read_definitions(path)
+    for path in models:
+        loader.read_model(path)
+    for storage in storages:
+        loader.read_storage(storage)
 
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.unlink(missing_ok=True)
-    with sqlite3.connect(out) as db:
-        db.executescript(ddl())
-        db.executemany(
-            "INSERT INTO data_sources VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            [
-                (s.key, s.name, s.uuid, s.rdbms, s.format_version, s.driver, s.jdbc_url, s.definition_file, s.model_file)
-                for s in sources.values()
-            ],
-        )
-        for source, objects in loaded:
-            resolved = resolve_paths(objects)
-            db.executemany(
-                "INSERT OR REPLACE INTO objects VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                [(source.key, o.id, o.parent_id, o.kind, o.name, d, s, p) for o, d, s, p in resolved],
-            )
-            db.executemany(
-                "INSERT OR REPLACE INTO props VALUES (?, ?, ?, ?)",
-                [(source.key, o.id, key, value) for o in objects for key, value in o.props.items()],
-            )
-        db.executemany(
-            "INSERT INTO sources VALUES (?, ?, ?, ?, ?)",
-            [(t.data_source, t.path, t.kind, t.name, t.text) for t in texts],
-        )
-        counts = dict(db.execute("SELECT kind, count(*) FROM objects GROUP BY kind ORDER BY count(*) DESC"))
+    for stale in (out, out.with_name(out.name + "-wal"), out.with_name(out.name + "-shm")):
+        stale.unlink(missing_ok=True)
+    engine = sqlite_engine(out, read_only=False)
+    Base.metadata.create_all(engine)
+    # Keep the loaded attributes readable after commit: the summary below prints them.
+    with Session(engine, expire_on_commit=False) as session, session.begin():
+        # A child can come before its parent in the XML: check foreign keys at commit.
+        session.execute(text("PRAGMA defer_foreign_keys = ON"))
+        session.add_all(loader.sources.values())
+        session.flush()
+        for entity, rows in ((DbObject, loader.object_rows), (Prop, loader.prop_rows), (SourceText, loader.source_rows)):
+            if rows:
+                session.execute(insert(entity), rows)
+        counts = session.execute(
+            select(DbObject.kind, func.count()).group_by(DbObject.kind).order_by(func.count().desc())
+        ).all()
+    with engine.connect() as connection:
+        connection.exec_driver_sql("PRAGMA wal_checkpoint(TRUNCATE)")
+    engine.dispose()
 
     print(f"wrote {out}")
-    print(f"data sources: {len(sources)}  model files: {len(models)}  source texts: {len(texts)}")
-    for source in sources.values():
+    print(f"data sources: {len(loader.sources)}  model files: {len(models)}  source texts: {len(loader.source_rows)}")
+    for source in loader.sources.values():
         print(f"  {source.key}  {source.name or '?'}  {source.rdbms or '-'}  {source.model_file or 'no model'}")
-    print("objects: " + ", ".join(f"{kind} {n}" for kind, n in counts.items()))
+    print("objects: " + ", ".join(f"{kind} {n}" for kind, n in counts))
 
 
 def query(db_path: Path, sql: str, as_json: bool) -> None:
     if not db_path.is_file():
         sys.exit(f"not found: {db_path}")
-    with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as db:
+    engine = sqlite_engine(db_path, read_only=True)
+    with Session(engine) as session:
         try:
-            cursor = db.execute(sql)
-        except sqlite3.Error as error:
-            sys.exit(f"sql error: {error}")
-        headers = [column[0] for column in cursor.description or []]
-        rows = cursor.fetchall()
+            result = session.execute(text(sql))
+        except SQLAlchemyError as error:
+            sys.exit(f"sql error: {error.__cause__ or error}")
+        headers = list(result.keys())
+        rows = result.all() if result.returns_rows else []
+    engine.dispose()
     match as_json:
         case True:
             print(json.dumps([dict(zip(headers, row)) for row in rows], indent=1, default=str))
@@ -366,9 +458,14 @@ def query(db_path: Path, sql: str, as_json: bool) -> None:
 def schema(db_path: Path) -> None:
     if not db_path.is_file():
         sys.exit(f"not found: {db_path}")
-    with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as db:
-        for (sql,) in db.execute("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND type IN ('table', 'view')"):
-            print(sql + ";\n")
+    engine = sqlite_engine(db_path, read_only=True)
+    with Session(engine) as session:
+        statements = session.scalars(
+            text("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND type IN ('table', 'view')")
+        ).all()
+    engine.dispose()
+    for sql in statements:
+        print(sql.strip() + ";\n")
 
 
 def main() -> None:
