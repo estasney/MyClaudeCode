@@ -11,14 +11,12 @@ the stored source text of views and routines into SQLite.
 
 Usage:
     uv run jb_db_parser.py build <PATH> [<PATH> ...] [--out FILE]
-    uv run jb_db_parser.py query <DB> "<SQL>" [--json]
     uv run jb_db_parser.py schema <DB>
 """
 
 from __future__ import annotations
 
 import argparse
-import json
 import re
 import sqlite3
 import sys
@@ -50,7 +48,6 @@ from sqlalchemy import (
     select,
     text,
 )
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.associationproxy import AssociationProxy, association_proxy
 from sqlalchemy.orm import (
     DeclarativeBase,
@@ -534,28 +531,6 @@ def build(roots: list[Path], out: Path) -> None:
     print("objects: " + ", ".join(f"{kind} {n}" for kind, n in counts))
 
 
-def query(db_path: Path, sql: str, *, as_json: bool) -> None:
-    if not db_path.is_file():
-        sys.exit(f"not found: {db_path}")
-    engine = sqlite_engine(db_path, read_only=True)
-    # Ad hoc SQL text has no ORM entities, so it runs on a Core connection.
-    with engine.connect() as connection:
-        try:
-            result = connection.execute(text(sql))
-        except SQLAlchemyError as error:
-            sys.exit(f"sql error: {error.__cause__ or error}")
-        headers = list(result.keys())
-        rows = result.all() if result.returns_rows else ()
-    engine.dispose()
-    match as_json:
-        case True:
-            print(json.dumps([dict(zip(headers, row, strict=True)) for row in rows], indent=1, default=str))
-        case False:
-            print("\t".join(headers))
-            for row in rows:
-                print("\t".join("" if value is None else str(value).replace("\n", "\\n") for value in row))
-
-
 def schema(db_path: Path) -> None:
     if not db_path.is_file():
         sys.exit(f"not found: {db_path}")
@@ -573,7 +548,7 @@ def schema(db_path: Path) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Load JetBrains IDE database metadata into SQLite and query it.")
+    parser = argparse.ArgumentParser(description="Load JetBrains IDE database metadata into SQLite.")
     commands = parser.add_subparsers(dest="command", required=True)
 
     build_cmd = commands.add_parser("build", help="parse metadata into a SQLite file")
@@ -582,11 +557,6 @@ def main() -> None:
     )
     build_cmd.add_argument("--out", type=Path, default=Path(".claude/jb-db/metadata.sqlite"))
 
-    query_cmd = commands.add_parser("query", help="run read-only SQL against a built file")
-    query_cmd.add_argument("db", type=Path)
-    query_cmd.add_argument("sql")
-    query_cmd.add_argument("--json", action="store_true")
-
     schema_cmd = commands.add_parser("schema", help="print the tables and views of a built file")
     schema_cmd.add_argument("db", type=Path)
 
@@ -594,8 +564,6 @@ def main() -> None:
     match args.command:
         case "build":
             build([path.expanduser() for path in args.paths], args.out.expanduser())
-        case "query":
-            query(args.db.expanduser(), args.sql, as_json=args.json)
         case "schema":
             schema(args.db.expanduser())
         case unknown:

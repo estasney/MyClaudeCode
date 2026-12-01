@@ -1,7 +1,7 @@
 ---
 name: jb-db-parser
 description: Load the database metadata a JetBrains IDE (DataGrip, IntelliJ IDEA Ultimate, PyCharm Professional and others) has introspected - databases, schemas, tables, views, columns, keys, foreign keys, indexes, view and routine source - into a SQLite file and query it. Use when asked about the structure of a database that a JetBrains data source points at, when writing SQL against such a database without a live connection, or when the user mentions .idea/dataSources, DataGrip metadata, or the IDE's database schema cache.
-allowed-tools: Bash(uv run:*), Bash(find:*), Bash(ls:*)
+allowed-tools: Bash(uv run:*), Bash(sqlite3:*), Bash(find:*), Bash(ls:*)
 ---
 
 # JetBrains Database Metadata Parser
@@ -45,16 +45,15 @@ uv run "${CLAUDE_SKILL_DIR}/scripts/jb_db_parser.py" build "<PATH>" [<PATH> ...]
 
 The default output is `.claude/jb-db/metadata.sqlite` in the working directory. A build replaces the file. The build prints each data source it found and a count of objects per kind. Do not pass a home directory as a path: discovery reads every `*.xml` below each path.
 
-Query the file. The connection is read-only:
+Print the DDL of every table and view in the file:
 
 ```bash
-uv run "${CLAUDE_SKILL_DIR}/scripts/jb_db_parser.py" query "<FILE>" "<SQL>" [--json]
 uv run "${CLAUDE_SKILL_DIR}/scripts/jb_db_parser.py" schema "<FILE>"
 ```
 
-`query` prints tab-separated rows with a header line, or a JSON array with `--json`. `schema` prints the DDL of every table and view in the file.
+Query the file with any SQLite client, for example the `sqlite3` command. Open it read-only.
 
-The script uses SQLAlchemy 2.1. The build writes in WAL mode with foreign keys on. `query` and `schema` set `PRAGMA query_only`, so a write statement fails. For work that SQL alone does not suit, import the ORM models (`DataSource`, `DbObject`, `Prop`, `SourceText`) from the script. `DbObject` has `parent`, `children`, `data_source`, and `values`, a dictionary of its properties.
+The script uses SQLAlchemy 2.1. The build writes in WAL mode with foreign keys on. For work that SQL alone does not suit, import the ORM models (`DataSource`, `DbObject`, `Prop`, `SourceText`) from the script. `DbObject` has `parent`, `children`, `data_source`, and `values`, a dictionary of its properties.
 
 ## Output Schema
 
