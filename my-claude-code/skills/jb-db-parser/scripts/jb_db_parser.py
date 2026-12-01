@@ -29,18 +29,40 @@ from itertools import count
 from pathlib import Path
 from typing import ClassVar
 
-from sqlalchemy import DDL, Engine, ForeignKey, Text, UniqueConstraint, create_engine, event, func, insert, select, text
+from sqlalchemy import (
+    ColumnElement,
+    Engine,
+    ForeignKey,
+    Integer,
+    MetaData,
+    SQLColumnExpression,
+    Text,
+    UniqueConstraint,
+    and_,
+    case,
+    cast,
+    create_engine,
+    event,
+    func,
+    insert,
+    inspect,
+    or_,
+    select,
+    text,
+)
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.associationproxy import AssociationProxy, association_proxy
 from sqlalchemy.orm import (
     DeclarativeBase,
     Mapped,
     Session,
+    aliased,
     attribute_keyed_dict,
     mapped_column,
     relationship,
 )
 from sqlalchemy.pool import ConnectionPoolEntry
+from sqlalchemy.schema import CreateTable, CreateView
 
 
 class Base(DeclarativeBase):
@@ -132,57 +154,122 @@ class SourceText(Base):
     data_source: Mapped[DataSource] = relationship(back_populates="sources")
 
 
-def view_ddl() -> list[str]:
+def flag(value: SQLColumnExpression[str | None]) -> ColumnElement[bool]:
+    """A dbm boolean property: present as '1' when true, absent when false."""
+    return func.coalesce(value, "0") == "1"
+
+
+def name_list(value: SQLColumnExpression[str | None]) -> ColumnElement[str | None]:
+    """ColNames and RefColNames separate names with a newline."""
+    return func.replace(value, "\n", ", ")
+
+
+def register_views(metadata: MetaData) -> list[CreateView]:
+    """Attach the convenience views to the metadata, so that create_all emits them after the tables."""
+    comment = aliased(Prop, name="comment_prop")
+    relations = CreateView(
+        select(
+            DataSource.key.label("data_source"),
+            DbObject.database,
+            DbObject.schema,
+            DbObject.name.label("relation"),
+            DbObject.kind,
+            DbObject.id,
+            comment.value.label("comment"),
+        )
+        .join(DbObject.data_source)
+        .outerjoin(comment, and_(comment.object_id == DbObject.id, comment.key == "Comment"))
+        .where(DbObject.kind.in_(("table", "view", "mat-view", "foreign-table"))),
+        "v_relations",
+        metadata=metadata,
+    )
+    relation = relations.table.c
+
+    column = aliased(DbObject, name="col")
+    column_props = {
+        key: aliased(Prop, name=f"p_{key.lower()}")
+        for key in ("Position", "DataType", "NotNull", "DefaultExpression", "Comment")
+    }
+    data_type = column_props["DataType"].value
+    columns_select = (
+        select(
+            relation.data_source,
+            relation.database,
+            relation.schema,
+            relation.relation,
+            relation.kind.label("relation_kind"),
+            column.name.label("column_name"),
+            cast(column_props["Position"].value, Integer).label("position"),
+            case(
+                (func.instr(data_type, "|") > 0, func.substr(data_type, 1, func.instr(data_type, "|") - 1)),
+                else_=data_type,
+            ).label("data_type"),
+            flag(column_props["NotNull"].value).label("not_null"),
+            column_props["DefaultExpression"].value.label("default_expression"),
+            column_props["Comment"].value.label("comment"),
+        )
+        .select_from(relations.table)
+        .join(column, and_(column.parent_id == relation.id, column.kind == "column"))
+    )
+    for key, prop in column_props.items():
+        columns_select = columns_select.outerjoin(prop, and_(prop.object_id == column.id, prop.key == key))
+
+    constraint = aliased(DbObject, name="con")
+    constraint_props = {
+        key: aliased(Prop, name=f"p_{key.lower()}")
+        for key in ("ColNames", "Primary", "Unique", "RefSchemaName", "RefTableName", "RefColNames", "Predicate")
+    }
+    constraints_select = (
+        select(
+            relation.data_source,
+            relation.database,
+            relation.schema,
+            relation.relation,
+            constraint.kind,
+            constraint.name.label("constraint_name"),
+            name_list(constraint_props["ColNames"].value).label("columns"),
+            flag(constraint_props["Primary"].value).label("is_primary"),
+            or_(constraint.kind == "key", flag(constraint_props["Unique"].value)).label("is_unique"),
+            constraint_props["RefSchemaName"].value.label("ref_schema"),
+            constraint_props["RefTableName"].value.label("ref_relation"),
+            name_list(constraint_props["RefColNames"].value).label("ref_columns"),
+            constraint_props["Predicate"].value.label("predicate"),
+        )
+        .select_from(relations.table)
+        .join(
+            constraint,
+            and_(
+                constraint.parent_id == relation.id,
+                constraint.kind.in_(("key", "foreign-key", "index", "check")),
+            ),
+        )
+    )
+    for key, prop in constraint_props.items():
+        constraints_select = constraints_select.outerjoin(prop, and_(prop.object_id == constraint.id, prop.key == key))
+    constraints = CreateView(constraints_select, "v_constraints", metadata=metadata)
+    found = constraints.table.c
+
+    foreign_keys = CreateView(
+        select(
+            found.data_source,
+            found.database,
+            found.schema,
+            found.relation,
+            found.constraint_name,
+            found.columns,
+            func.coalesce(found.ref_schema, found.schema).label("ref_schema"),
+            found.ref_relation,
+            found.ref_columns,
+        ).where(found.kind == "foreign-key"),
+        "v_foreign_keys",
+        metadata=metadata,
+    )
     return [
-        """
-CREATE VIEW v_relations AS
-SELECT d.key AS data_source, o.database, o.schema, o.name AS relation, o.kind, o.id,
-       (SELECT p.value FROM props p WHERE p.object_id = o.id AND p.key = 'Comment') AS comment
-FROM objects o JOIN data_sources d ON d.id = o.data_source_id
-WHERE o.kind IN ('table', 'view', 'mat-view', 'foreign-table')
-""",
-        """
-CREATE VIEW v_columns AS
-SELECT r.data_source, r.database, r.schema, r.relation, r.kind AS relation_kind,
-       c.name AS column_name,
-       CAST(MAX(CASE p.key WHEN 'Position' THEN p.value END) AS INTEGER) AS position,
-       MAX(CASE p.key WHEN 'DataType' THEN
-           CASE WHEN instr(p.value, '|') > 0 THEN substr(p.value, 1, instr(p.value, '|') - 1)
-                ELSE p.value END END) AS data_type,
-       COALESCE(MAX(CASE p.key WHEN 'NotNull' THEN p.value END), '0') = '1' AS not_null,
-       MAX(CASE p.key WHEN 'DefaultExpression' THEN p.value END) AS default_expression,
-       MAX(CASE p.key WHEN 'Comment' THEN p.value END) AS comment
-FROM v_relations r
-JOIN objects c ON c.parent_id = r.id AND c.kind = 'column'
-LEFT JOIN props p ON p.object_id = c.id
-GROUP BY c.id
-""",
-        """
-CREATE VIEW v_constraints AS
-SELECT r.data_source, r.database, r.schema, r.relation, k.kind, k.name AS constraint_name,
-       replace(MAX(CASE p.key WHEN 'ColNames' THEN p.value END), char(10), ', ') AS columns,
-       COALESCE(MAX(CASE p.key WHEN 'Primary' THEN p.value END), '0') = '1' AS is_primary,
-       k.kind = 'key' OR COALESCE(MAX(CASE p.key WHEN 'Unique' THEN p.value END), '0') = '1' AS is_unique,
-       MAX(CASE p.key WHEN 'RefSchemaName' THEN p.value END) AS ref_schema,
-       MAX(CASE p.key WHEN 'RefTableName' THEN p.value END) AS ref_relation,
-       replace(MAX(CASE p.key WHEN 'RefColNames' THEN p.value END), char(10), ', ') AS ref_columns,
-       MAX(CASE p.key WHEN 'Predicate' THEN p.value END) AS predicate
-FROM v_relations r
-JOIN objects k ON k.parent_id = r.id AND k.kind IN ('key', 'foreign-key', 'index', 'check')
-LEFT JOIN props p ON p.object_id = k.id
-GROUP BY k.id
-""",
-        """
-CREATE VIEW v_foreign_keys AS
-SELECT data_source, database, schema, relation, constraint_name, columns,
-       COALESCE(ref_schema, schema) AS ref_schema, ref_relation, ref_columns
-FROM v_constraints WHERE kind = 'foreign-key'
-""",
+        relations,
+        CreateView(columns_select, "v_columns", metadata=metadata),
+        constraints,
+        foreign_keys,
     ]
-
-
-for statement in view_ddl():
-    event.listen(Base.metadata, "after_create", DDL(statement))
 
 
 def sqlite_engine(path: Path, *, read_only: bool) -> Engine:
@@ -418,6 +505,7 @@ def build(roots: list[Path], out: Path) -> None:
     for stale in (out, out.with_name(out.name + "-wal"), out.with_name(out.name + "-shm")):
         stale.unlink(missing_ok=True)
     engine = sqlite_engine(out, read_only=False)
+    register_views(Base.metadata)
     Base.metadata.create_all(engine)
     # Keep the loaded attributes readable after commit: the summary below prints them.
     with Session(engine, expire_on_commit=False) as session, session.begin():
@@ -472,13 +560,16 @@ def schema(db_path: Path) -> None:
     if not db_path.is_file():
         sys.exit(f"not found: {db_path}")
     engine = sqlite_engine(db_path, read_only=True)
-    with Session(engine) as session:
-        statements = session.scalars(
-            text("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND type IN ('table', 'view')")
-        ).all()
+    inspector = inspect(engine)
+    tables = [
+        str(CreateTable(Base.metadata.tables[name]).compile(engine)).strip()
+        for name in inspector.get_table_names()
+        if name in Base.metadata.tables
+    ]
+    views = [str(inspector.get_view_definition(name)).strip() for name in inspector.get_view_names()]
     engine.dispose()
-    for sql in statements:
-        print(sql.strip() + ";\n")
+    for statement in tables + views:
+        print(statement + ";\n")
 
 
 def main() -> None:
