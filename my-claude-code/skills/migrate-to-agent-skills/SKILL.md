@@ -28,7 +28,7 @@ The repo-tree and jb-db-parser skills keep no data in a plugin directory. They n
 
 ## 1. Check the agent-skills plugins
 
-Run `claude plugin list`. Make sure that `handoff@agent-skills` and `lessons@agent-skills` are installed and enabled. If one is not, stop and tell the user.
+Run `claude plugin list`. Make sure that `handoff@estasney-skills` and `lessons@estasney-skills` are installed and enabled. If one is not, stop and tell the user.
 
 Call the `get_settings` tool of the handoff plugin. Record `data_dir`, `settings_file` and `settings`. Every later step uses them.
 
@@ -64,7 +64,7 @@ The keys `lessons_space`, `embedding_repo_id` and `device` have the same names i
 
 Chroma can damage a store that two processes open at the same time. Thus both stores must be closed before the script runs.
 
-1. Run `claude plugin disable vexicon@my-claude-code` and `claude plugin disable lessons@agent-skills`.
+1. Run `claude plugin disable vexicon@my-claude-code` and `claude plugin disable lessons@estasney-skills`.
 2. Tell the user to close all other Claude Code sessions and to run `/reload-plugins --force` in this session. You cannot run a slash command. Wait until the user confirms.
 3. Run `pgrep -fl '[v]exicon'`. If it shows a process, stop and show it to the user. Continue when it shows nothing.
 4. Run the plan. Use the `device` value from step 3.
@@ -83,7 +83,7 @@ Chroma can damage a store that two processes open at the same time. Thus both st
 
    A merge calculates the embeddings again with the model of the target space. The model must be in the local Hugging Face cache. It is there when the old plugin used it on this computer. Each entry keeps its creation time and its metadata.
 5. After the user approves, run the same command with `--apply`.
-6. Run `claude plugin enable lessons@agent-skills`. Tell the user to run `/reload-plugins --force`. Wait until the user confirms.
+6. Run `claude plugin enable lessons@estasney-skills`. Tell the user to run `/reload-plugins --force`. Wait until the user confirms.
 7. Call `vexicon_list_spaces` and `vexicon_describe_space` for each space. Each space must have at least as many entries as the old space. A conflict or an entry without text is the only permitted difference.
 
 Keep `vexicon@my-claude-code` disabled. Then the old store does not change after the migration.
